@@ -136,7 +136,9 @@ class GitHub:
                 f'b{index}: object(oid: "{sha}") {{ ... on Blob {{ isBinary text }} }}'
                 for index, sha in enumerate(batch)
             )
-            query = f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}"
+            query = (
+                f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}"
+            )
             try:
                 response = self.request(
                     "POST",
