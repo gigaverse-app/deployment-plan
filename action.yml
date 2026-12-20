@@ -28,6 +28,7 @@ runs:
         key: deployment-plan-blobs-v1-${{ github.repository_id }}-${{ github.event_name }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
           deployment-plan-blobs-v1-${{ github.repository_id }}-${{ github.event_name }}-
+          deployment-plan-blobs-v1-${{ github.repository_id }}-
     - uses: actions/setup-python@v6
       with:
         python-version: '3.12'

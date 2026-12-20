@@ -6,6 +6,9 @@ import json
 import os
 import tempfile
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote
+
+import httpx
 
 from deployment_plan.cli import run, sync_checkbox
 from deployment_plan.github import GitHub
@@ -15,19 +18,33 @@ from deployment_plan.planning import plan
 from deployment_plan.render import PLAN_MARKER, markdown
 
 
+def _tree_entries(api: GitHub, ref: str, prefix: PurePosixPath) -> list[tuple[PurePosixPath, dict]]:
+    """Fetch only the manifest subtree when possible to avoid large full-repo trees."""
+    if prefix.suffix not in {".yaml", ".yml"}:
+        subtree_ref = quote(f"{ref}:{prefix.as_posix()}", safe=":/")
+        try:
+            tree = api.request("GET", f"/repos/{api.repository}/git/trees/{subtree_ref}", params={"recursive": 1})
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {404, 422}:
+                raise
+        else:
+            if tree.get("truncated"):
+                raise ValueError("GitHub truncated the repository tree; use a smaller manifest data fetch")
+            return [(prefix / PurePosixPath(entry["path"]), entry) for entry in tree["tree"]]
+    tree = api.request("GET", f"/repos/{api.repository}/git/trees/{ref}", params={"recursive": 1})
+    if tree.get("truncated"):
+        raise ValueError("GitHub truncated the repository tree; use a smaller manifest data fetch")
+    return [(PurePosixPath(entry["path"]), entry) for entry in tree["tree"]]
+
+
 def snapshot(api: GitHub, ref: str, manifest: str, destination: Path) -> Path:
     """Read a bounded manifest subtree without checking out or importing PR code."""
     prefix = PurePosixPath(manifest)
     if prefix.is_absolute() or ".." in prefix.parts or not prefix.parts:
         raise ValueError("manifest must be a relative repository path")
-    tree = api.request("GET", f"/repos/{api.repository}/git/trees/{ref}", params={"recursive": 1})
-    if tree.get("truncated"):
-        raise ValueError("GitHub truncated the repository tree; use a smaller manifest data fetch")
     destination.mkdir(parents=True, exist_ok=True)
-    count = 0
-    total = 0
-    for entry in tree["tree"]:
-        path = PurePosixPath(entry["path"])
+    selected: list[tuple[PurePosixPath, dict]] = []
+    for path, entry in _tree_entries(api, ref, prefix):
         if path != prefix and prefix not in path.parents:
             continue
         if path.suffix not in {".yaml", ".yml"} or entry["type"] != "blob":
@@ -36,13 +53,18 @@ def snapshot(api: GitHub, ref: str, manifest: str, destination: Path) -> Path:
             raise ValueError(f"manifest must be a regular file: {path}")
         if entry.get("size", 0) > 1_000_000:
             raise ValueError(f"manifest is larger than 1 MB: {path}")
+        selected.append((path, entry))
+    if len(selected) > 1000:
+        raise ValueError("manifest inventory exceeds 10 MB or 1000 fragments")
+    api.prefetch_blobs([entry["sha"] for _, entry in selected])
+    total = 0
+    for path, entry in selected:
         blob = api.request("GET", f"/repos/{api.repository}/git/blobs/{entry['sha']}")
         if blob["encoding"] != "base64":
             raise ValueError(f"unexpected blob encoding: {path}")
         content = base64.b64decode(blob["content"])
         total += len(content)
-        count += 1
-        if total > 10_000_000 or count > 1000:
+        if total > 10_000_000:
             raise ValueError("manifest inventory exceeds 10 MB or 1000 fragments")
         target = destination / str(path)
         target.parent.mkdir(parents=True, exist_ok=True)
