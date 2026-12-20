@@ -9,6 +9,7 @@ import pytest
 import respx
 
 from deployment_plan import github as transport
+from deployment_plan.automation import snapshot
 from deployment_plan.github import RECEIPT_MARKER, GitHub
 from deployment_plan.models import Action, Inventory, Receipt
 from deployment_plan.planning import plan
@@ -183,3 +184,78 @@ def test_permission_denials_and_exhausted_retries_preserve_failure():
             api.comments(42)
         assert sleep.call_count == 2
         api.close()
+
+
+@respx.mock
+def test_prefetch_blobs_batches_via_graphql_verifies_sha_and_falls_back_on_mismatch(tmp_path, monkeypatch):
+    first_raw = b"version: 1\nactions: []\n"
+    second_raw = b"version: 1\nactions:\n  - id: a\n"
+    first_sha = hashlib.sha1(f"blob {len(first_raw)}\0".encode() + first_raw).hexdigest()
+    second_sha = hashlib.sha1(f"blob {len(second_raw)}\0".encode() + second_raw).hexdigest()
+    graphql = respx.post("https://api.github.com/graphql").respond(
+        200,
+        json={
+            "data": {
+                "repository": {
+                    "b0": {"isBinary": False, "text": first_raw.decode()},
+                    "b1": {"isBinary": False, "text": "tampered content"},
+                }
+            }
+        },
+    )
+    rest_first = respx.get(BASE + f"/git/blobs/{first_sha}").respond(500)
+    rest_second = respx.get(BASE + f"/git/blobs/{second_sha}").respond(
+        200, json={"encoding": "base64", "content": base64.b64encode(second_raw).decode()}
+    )
+    monkeypatch.setenv("DEPLOYMENT_PLAN_BLOB_CACHE", str(tmp_path))
+    api = GitHub(REPOSITORY, "test-token")
+    api.prefetch_blobs([first_sha, second_sha, first_sha])
+    assert graphql.call_count == 1
+    assert base64.b64decode(api.request("GET", f"/repos/{REPOSITORY}/git/blobs/{first_sha}")["content"]) == first_raw
+    assert rest_first.call_count == 0
+    assert (tmp_path / first_sha).exists()
+    assert not (tmp_path / second_sha).exists()
+    assert base64.b64decode(api.request("GET", f"/repos/{REPOSITORY}/git/blobs/{second_sha}")["content"]) == second_raw
+    assert rest_second.call_count == 1
+    api.close()
+
+
+def test_action_cache_restore_keys_allow_cross_event_blob_reuse():
+    from pathlib import Path
+
+    action = (Path(__file__).resolve().parents[2] / "action.yml").read_text()
+    assert "deployment-plan-blobs-v1-${{ github.repository_id }}-${{ github.event_name }}-" in action
+    assert "\n          deployment-plan-blobs-v1-${{ github.repository_id }}-\n" in action
+
+
+@respx.mock
+def test_graphql_null_data_falls_back_to_rest(tmp_path):
+    files = [b"first", b"second"]
+    entries = []
+    for i, raw in enumerate(files):
+        sha = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+        entries.append({"path": f"{i}.yaml", "type": "blob", "mode": "100644", "size": len(raw), "sha": sha})
+        respx.get(BASE + f"/git/blobs/{sha}").respond(
+            200, json={"encoding": "base64", "content": base64.b64encode(raw).decode()}
+        )
+    respx.get(BASE + "/git/trees/main:plans").respond(200, json={"tree": entries})
+    respx.post("https://api.github.com/graphql").respond(
+        200, json={"data": None, "errors": [{"message": "unavailable"}]}
+    )
+    api = GitHub(REPOSITORY, "test-token")
+    path = snapshot(api, "main", "plans", tmp_path)
+    assert [item.read_bytes() for item in sorted(path.iterdir())] == files
+    api.close()
+
+
+@respx.mock
+def test_snapshot_rejects_oversized_inventory_before_any_blob_fetch(tmp_path):
+    entries = [
+        {"path": f"{i}.yaml", "type": "blob", "mode": "100644", "size": 1_000_000, "sha": f"{i:040x}"}
+        for i in range(11)
+    ]
+    respx.get(BASE + "/git/trees/main:plans").respond(200, json={"tree": entries})
+    api = GitHub(REPOSITORY, "test-token")
+    with pytest.raises(ValueError, match="10 MB"):
+        snapshot(api, "main", "plans", tmp_path)
+    api.close()

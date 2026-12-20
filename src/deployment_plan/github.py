@@ -86,13 +86,11 @@ class GitHub:
     def close(self) -> None:
         self.client.close()
 
-    def request(self, method: str, path: str, **kwargs: Any) -> Any:
-        match = re.fullmatch(rf"/repos/{re.escape(self.repository)}/git/blobs/([0-9a-f]{{40}})", path)
-        sha = match[1] if method == "GET" and match and not kwargs else None
-        cache_file = self._blob_cache / sha if self._blob_cache and sha else None
+    def _read_cached_blob(self, sha: str) -> Any | None:
         if sha in self._blobs:
             return self._blobs[sha]
-        if cache_file:
+        if self._blob_cache:
+            cache_file = self._blob_cache / sha
             try:
                 cached = json.loads(cache_file.read_text())
                 if valid_blob(cached, sha):
@@ -100,6 +98,76 @@ class GitHub:
                     return cached
             except (OSError, ValueError):
                 pass  # Missing or damaged cache entries are recovered from GitHub.
+        return None
+
+    def _cache_blob(self, sha: str, data: Any) -> bool:
+        if not valid_blob(data, sha):
+            return False
+        self._blobs[sha] = data
+        if self._blob_cache:
+            cache_file = self._blob_cache / sha
+            try:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(json.dumps(data))
+            except OSError:
+                pass  # An unavailable cache cannot prevent validation.
+        return True
+
+    def prefetch_blobs(self, shas: list[str], *, batch_size: int = 50) -> None:
+        """Batch-fetch uncached text blobs via GraphQL in groups of up to batch_size.
+
+        Every blob is verified against its Git SHA-1 before caching; binary blobs or
+        GraphQL transport errors fall back transparently to individual REST blob reads.
+        """
+        missing: list[str] = []
+        seen: set[str] = set()
+        for sha in shas:
+            if sha in seen or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                continue
+            seen.add(sha)
+            if self._read_cached_blob(sha) is None:
+                missing.append(sha)
+        if len(missing) < 2:
+            return
+        owner, name = self.repository.split("/", 1)
+        for start in range(0, len(missing), batch_size):
+            batch = missing[start : start + batch_size]
+            fields = " ".join(
+                f'b{index}: object(oid: "{sha}") {{ ... on Blob {{ isBinary text }} }}'
+                for index, sha in enumerate(batch)
+            )
+            query = (
+                f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}"
+            )
+            # Optional prefetch must not sleep until a GraphQL quota reset.
+            try:
+                response = self.client.post(
+                    "/graphql",
+                    headers=self.headers,
+                    json={"query": query, "variables": {"owner": owner, "name": name}},
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except (httpx.HTTPError, ValueError):
+                return
+            data = payload.get("data") if isinstance(payload, dict) else None
+            repo_data = data.get("repository") if isinstance(data, dict) else None
+            if not isinstance(repo_data, dict):
+                return
+            for index, sha in enumerate(batch):
+                blob = repo_data.get(f"b{index}")
+                if not isinstance(blob, dict) or blob.get("isBinary") or not isinstance(blob.get("text"), str):
+                    continue
+                encoded = base64.b64encode(blob["text"].encode("utf-8")).decode("ascii")
+                self._cache_blob(sha, {"encoding": "base64", "content": encoded})
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        match = re.fullmatch(rf"/repos/{re.escape(self.repository)}/git/blobs/([0-9a-f]{{40}})", path)
+        sha = match[1] if method == "GET" and match and not kwargs else None
+        if sha:
+            cached = self._read_cached_blob(sha)
+            if cached is not None:
+                return cached
         for attempt in range(3):
             response = self.client.request(method, path, headers=self.headers, **kwargs)
             delay = rate_limit_delay(response, attempt)
@@ -109,14 +177,8 @@ class GitHub:
             time.sleep(delay)
         response.raise_for_status()
         data = response.json() if response.content else None
-        if sha and valid_blob(data, sha):
-            self._blobs[sha] = data
-            if cache_file:
-                try:
-                    cache_file.parent.mkdir(parents=True, exist_ok=True)
-                    cache_file.write_text(json.dumps(data))
-                except OSError:
-                    pass  # An unavailable cache cannot prevent validation.
+        if sha:
+            self._cache_blob(sha, data)
         return data
 
     def comments(self, pr: int) -> list[Comment]:

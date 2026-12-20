@@ -3,6 +3,7 @@
 import base64
 import json
 import re
+from urllib.parse import unquote
 
 import httpx
 import respx
@@ -41,8 +42,27 @@ class GitHubHarness:
                 if login in self.permissions
                 else httpx.Response(404)
             )
-        if match := re.fullmatch(prefix + r"/git/trees/([^/]+)", path):
-            files = self.files[match[1]]
+        if match := re.fullmatch(prefix + r"/git/trees/(.+)", path):
+            spec = unquote(match[1])
+            if ":" in spec:
+                ref, sub = spec.split(":", 1)
+                sub_prefix = sub.rstrip("/") + "/"
+                files = self.files[ref]
+                entries = [
+                    {
+                        "path": key[len(sub_prefix) :],
+                        "type": "blob",
+                        "mode": "100644",
+                        "sha": ref + "_" + str(index),
+                        "size": len(value),
+                    }
+                    for index, (key, value) in enumerate(files.items())
+                    if key.startswith(sub_prefix)
+                ]
+                if not entries:
+                    return httpx.Response(404, json={"message": "Not Found"})
+                return httpx.Response(200, json={"truncated": False, "tree": entries})
+            files = self.files[spec]
             return httpx.Response(
                 200,
                 json={
@@ -52,7 +72,7 @@ class GitHubHarness:
                             "path": key,
                             "type": "blob",
                             "mode": "100644",
-                            "sha": match[1] + "_" + str(index),
+                            "sha": spec + "_" + str(index),
                             "size": len(value),
                         }
                         for index, (key, value) in enumerate(files.items())
