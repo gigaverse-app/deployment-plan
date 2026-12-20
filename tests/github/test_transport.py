@@ -9,6 +9,7 @@ import pytest
 import respx
 
 from deployment_plan import github as transport
+from deployment_plan.automation import snapshot
 from deployment_plan.github import RECEIPT_MARKER, GitHub
 from deployment_plan.models import Action, Inventory, Receipt
 from deployment_plan.planning import plan
@@ -225,3 +226,36 @@ def test_action_cache_restore_keys_allow_cross_event_blob_reuse():
     action = (Path(__file__).resolve().parents[2] / "action.yml").read_text()
     assert "deployment-plan-blobs-v1-${{ github.repository_id }}-${{ github.event_name }}-" in action
     assert "\n          deployment-plan-blobs-v1-${{ github.repository_id }}-\n" in action
+
+
+@respx.mock
+def test_graphql_null_data_falls_back_to_rest(tmp_path):
+    files = [b"first", b"second"]
+    entries = []
+    for i, raw in enumerate(files):
+        sha = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+        entries.append({"path": f"{i}.yaml", "type": "blob", "mode": "100644", "size": len(raw), "sha": sha})
+        respx.get(BASE + f"/git/blobs/{sha}").respond(
+            200, json={"encoding": "base64", "content": base64.b64encode(raw).decode()}
+        )
+    respx.get(BASE + "/git/trees/main:plans").respond(200, json={"tree": entries})
+    respx.post("https://api.github.com/graphql").respond(
+        200, json={"data": None, "errors": [{"message": "unavailable"}]}
+    )
+    api = GitHub(REPOSITORY, "test-token")
+    path = snapshot(api, "main", "plans", tmp_path)
+    assert [item.read_bytes() for item in sorted(path.iterdir())] == files
+    api.close()
+
+
+@respx.mock
+def test_snapshot_rejects_oversized_inventory_before_any_blob_fetch(tmp_path):
+    entries = [
+        {"path": f"{i}.yaml", "type": "blob", "mode": "100644", "size": 1_000_000, "sha": f"{i:040x}"}
+        for i in range(11)
+    ]
+    respx.get(BASE + "/git/trees/main:plans").respond(200, json={"tree": entries})
+    api = GitHub(REPOSITORY, "test-token")
+    with pytest.raises(ValueError, match="10 MB"):
+        snapshot(api, "main", "plans", tmp_path)
+    api.close()

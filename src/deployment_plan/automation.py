@@ -54,15 +54,18 @@ def snapshot(api: GitHub, ref: str, manifest: str, destination: Path) -> Path:
         if entry.get("size", 0) > 1_000_000:
             raise ValueError(f"manifest is larger than 1 MB: {path}")
         selected.append((path, entry))
-    if len(selected) > 1000:
+    if len(selected) > 1000 or sum(entry.get("size", 0) for _, entry in selected) > 10_000_000:
         raise ValueError("manifest inventory exceeds 10 MB or 1000 fragments")
-    api.prefetch_blobs([entry["sha"] for _, entry in selected])
+    # Do not batch unbounded content if the tree omitted sizes.
+    api.prefetch_blobs([entry["sha"] for _, entry in selected if "size" in entry])
     total = 0
     for path, entry in selected:
         blob = api.request("GET", f"/repos/{api.repository}/git/blobs/{entry['sha']}")
         if blob["encoding"] != "base64":
             raise ValueError(f"unexpected blob encoding: {path}")
         content = base64.b64decode(blob["content"])
+        if len(content) > 1_000_000:
+            raise ValueError(f"manifest is larger than 1 MB: {path}")
         total += len(content)
         if total > 10_000_000:
             raise ValueError("manifest inventory exceeds 10 MB or 1000 fragments")

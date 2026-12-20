@@ -114,7 +114,7 @@ class GitHub:
         return True
 
     def prefetch_blobs(self, shas: list[str], *, batch_size: int = 50) -> None:
-        """Batch-fetch uncached text blobs via GraphQL so cold caches spend O(1) requests.
+        """Batch-fetch uncached text blobs via GraphQL in groups of up to batch_size.
 
         Every blob is verified against its Git SHA-1 before caching; binary blobs or
         GraphQL transport errors fall back transparently to individual REST blob reads.
@@ -139,15 +139,19 @@ class GitHub:
             query = (
                 f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}"
             )
+            # Optional prefetch must not sleep until a GraphQL quota reset.
             try:
-                response = self.request(
-                    "POST",
+                response = self.client.post(
                     "/graphql",
+                    headers=self.headers,
                     json={"query": query, "variables": {"owner": owner, "name": name}},
                 )
+                response.raise_for_status()
+                payload = response.json()
             except (httpx.HTTPError, ValueError):
                 return
-            repo_data = (response or {}).get("data", {}).get("repository") if isinstance(response, dict) else None
+            data = payload.get("data") if isinstance(payload, dict) else None
+            repo_data = data.get("repository") if isinstance(data, dict) else None
             if not isinstance(repo_data, dict):
                 return
             for index, sha in enumerate(batch):
