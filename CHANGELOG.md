@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/gigaverse-app/deployment-plan/compare/v0.1.2...v0.1.3) (2026-12-20)
+
+
+### Bug fixes
+
+* **github:** batch blob reads via GraphQL and share blob cache across PR events ([#11](https://github.com/gigaverse-app/deployment-plan/issues/11)) ([df54020](https://github.com/gigaverse-app/deployment-plan/commit/df54020b8c1d92544ba0a025065a708952c94fb8))
+
 ## [0.1.2](https://github.com/gigaverse-app/deployment-plan/compare/v0.1.1...v0.1.2) (2026-11-15)
 
 
