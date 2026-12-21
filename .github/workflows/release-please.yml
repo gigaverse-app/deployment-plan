@@ -44,7 +44,7 @@ jobs:
           fi
       - name: Prepare release PR or publish its GitHub release
         if: steps.current.outputs.matches == 'true'
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        uses: gigaverse-app/ci-esta/actions/release-please@v1
         with:
           # This credential triggers CI on release PRs and Publish on releases.
           # GITHUB_TOKEN would suppress those follow-up workflow events.
